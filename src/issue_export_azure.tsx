@@ -12,44 +12,12 @@ import {
 import { useState } from "react";
 import os from "os";
 import path from "path";
-import fs from "fs/promises";
 
-import { gitlab } from "./common";
-import { issueToAzureCsvRow, toAzureCsv } from "./export/azure_csv";
-import { parseIssueUrls } from "./export/issue_url";
-import { embedIssueMediaInMarkdown } from "./export/media_embed";
+import { ExportFormValues, ExportProgress, runExport } from "./export/run_export";
 import { getErrorMessage } from "./utils";
 
 interface Preferences {
   exportOutputDir?: string;
-}
-
-interface ExportFormValues {
-  issueUrlsInput: string;
-  areaPath: string;
-  iterationPath: string;
-  defaultTags: string;
-  embedVideos: boolean;
-}
-
-interface ExportProgress {
-  current: number;
-  total: number;
-  successCount: number;
-  warningCount: number;
-  currentLabel: string;
-  lastItem?: {
-    label: string;
-    status: "ok" | "warn";
-    message?: string;
-  };
-}
-
-interface ExportResult {
-  outputRowsCount: number;
-  warnings: string[];
-  outputFile: string;
-  outputDir: string;
 }
 
 function getOutputDirectory(): string {
@@ -59,107 +27,6 @@ function getOutputDirectory(): string {
     return configuredPath;
   }
   return path.join(os.homedir(), "Downloads");
-}
-
-async function runExport(
-  values: ExportFormValues,
-  onProgress: (progress: ExportProgress) => void,
-): Promise<ExportResult> {
-  const parseResult = parseIssueUrls(values.issueUrlsInput || "");
-
-  if (parseResult.refs.length <= 0) {
-    throw new Error(parseResult.errors.join("\n") || "No issue/work item URLs to process.");
-  }
-
-  const outputRows = [];
-  const warnings: string[] = [...parseResult.errors];
-  let successCount = 0;
-
-  for (let i = 0; i < parseResult.refs.length; i++) {
-    const ref = parseResult.refs[i];
-    const current = i + 1;
-    const currentLabel = `${ref.projectPath}/${ref.itemType}#${ref.itemIid}`;
-
-    onProgress({
-      current,
-      total: parseResult.refs.length,
-      successCount,
-      warningCount: warnings.length,
-      currentLabel,
-    });
-
-    try {
-      const project = await gitlab.getProjectByPath(ref.projectPath);
-      const issue =
-        ref.itemType === "work_items"
-          ? await gitlab.getWorkItem(project.id, ref.itemIid)
-          : await gitlab.getIssue(project.id, ref.itemIid, {});
-
-      const descriptionWithEmbeddedMedia = await embedIssueMediaInMarkdown(
-        issue.description || "",
-        issue.web_url,
-        gitlab,
-        project.id,
-        values.embedVideos,
-      );
-
-      const row = issueToAzureCsvRow(issue, descriptionWithEmbeddedMedia, {
-        areaPath: values.areaPath,
-        iterationPath: values.iterationPath,
-        defaultTags: values.defaultTags,
-      });
-
-      outputRows.push(row);
-      successCount++;
-
-      onProgress({
-        current,
-        total: parseResult.refs.length,
-        successCount,
-        warningCount: warnings.length,
-        currentLabel,
-        lastItem: {
-          label: currentLabel,
-          status: "ok",
-        },
-      });
-    } catch (error) {
-      const message = getErrorMessage(error);
-      warnings.push(`Issue ${currentLabel}: ${message}`);
-
-      onProgress({
-        current,
-        total: parseResult.refs.length,
-        successCount,
-        warningCount: warnings.length,
-        currentLabel,
-        lastItem: {
-          label: currentLabel,
-          status: "warn",
-          message,
-        },
-      });
-    }
-  }
-
-  if (outputRows.length <= 0) {
-    throw new Error(warnings.join("\n") || "No rows generated for CSV.");
-  }
-
-  const csv = toAzureCsv(outputRows);
-  const outputDir = getOutputDirectory();
-  await fs.mkdir(outputDir, { recursive: true });
-
-  const fileName = `gitlab-issues-azure-${new Date().toISOString().replace(/[:.]/g, "-")}.csv`;
-  const outputFile = path.join(outputDir, fileName);
-  await fs.writeFile(outputFile, csv, "utf-8");
-
-  return {
-    outputRowsCount: outputRows.length,
-    warnings,
-    outputFile,
-    outputDir,
-  };
 }
 
 export default function ExportIssuesToAzureCsvCommand() {
@@ -187,7 +54,7 @@ export default function ExportIssuesToAzureCsvCommand() {
     });
 
     try {
-      const result = await runExport(values, (progress) => {
+      const result = await runExport(values, getOutputDirectory(), (progress) => {
         setProgressInfo(progress);
         if (progress.lastItem) {
           setProgressItems((prev) => [progress.lastItem!, ...prev].slice(0, 10));
@@ -199,7 +66,11 @@ export default function ExportIssuesToAzureCsvCommand() {
       const warningCount = result.warnings.length;
       progressToast.style = Toast.Style.Success;
       progressToast.title = "Azure Csv Exported";
-      progressToast.message = `${result.outputRowsCount} rows saved${warningCount > 0 ? `, ${warningCount} warning(s)` : ""}`;
+      progressToast.message = `${result.outputRowsCount} rows saved${
+        result.childTaskCount > 0 ? ` (${result.childTaskCount} from child tasks)` : ""
+      }${result.commentCount > 0 ? `, ${result.commentCount} comment(s)` : ""}${
+        result.savedAttachments > 0 ? `, ${result.savedAttachments} attachment file(s)` : ""
+      }${warningCount > 0 ? `, ${warningCount} warning(s)` : ""}`;
       progressToast.primaryAction = {
         title: "Open Output Folder",
         onAction: async () => {
@@ -213,7 +84,9 @@ export default function ExportIssuesToAzureCsvCommand() {
         },
       };
 
-      await open(result.outputFile);
+      // Open the folder, not the CSV: Excel truncates cells above 32,767 characters, so re-saving the
+      // file from Excel would destroy the embedded base64 media.
+      await open(result.outputDir);
 
       if (warningCount > 0) {
         setUiWarnings(result.warnings);
@@ -283,7 +156,31 @@ export default function ExportIssuesToAzureCsvCommand() {
           <Form.TextField id="areaPath" title="Default Area Path" placeholder="MyOrg\\MyArea" storeValue />
           <Form.TextField id="iterationPath" title="Default Iteration Path" placeholder="MyOrg\\Sprint 42" storeValue />
           <Form.TextField id="defaultTags" title="Default Tags" placeholder="migration,gitlab" storeValue />
-          <Form.Checkbox id="embedVideos" label="Embed Videos as Base64 when possible" defaultValue={true} storeValue />
+          <Form.Checkbox
+            id="includeChildTasks"
+            label="Include child tasks of exported issues"
+            info="Child tasks are added as standalone rows. Issues and tasks are both imported as Product Backlog Item or Bug, never as Azure Tasks."
+            defaultValue={true}
+            storeValue
+          />
+          <Form.Dropdown
+            id="commentsMode"
+            title="GitLab Comments"
+            info="History = Azure Discussion field (one entry with all comments). Description = appended below the description. System notes are never exported."
+            defaultValue="history"
+            storeValue
+          >
+            <Form.Dropdown.Item value="history" title="Export to History (Discussion)" />
+            <Form.Dropdown.Item value="description" title="Append to Description" />
+            <Form.Dropdown.Item value="none" title="Don't export" />
+          </Form.Dropdown>
+          <Form.Checkbox
+            id="embedVideos"
+            label="Embed Videos as Base64 when possible"
+            info="Videos count against the ~1M character Azure field limit and may be stripped by Azure. Every attachment is always saved next to the CSV in a *_attachments folder."
+            defaultValue={true}
+            storeValue
+          />
         </>
       )}
     </Form>

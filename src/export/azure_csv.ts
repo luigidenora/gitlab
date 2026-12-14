@@ -1,10 +1,15 @@
 import { Issue } from "../gitlabapi";
 import { marked } from "marked";
+import { priorityFromLabels } from "./priority";
 
 export interface AzureMappingOptions {
   areaPath: string;
   iterationPath: string;
   defaultTags: string;
+  /** Priority already converted to the Azure scale from the native GitLab field (takes precedence over labels). */
+  nativePriority?: string;
+  /** GitLab comments (markdown) for the Azure History/Discussion field. */
+  historyMarkdown?: string;
 }
 
 export interface AzureCsvRow {
@@ -20,6 +25,7 @@ export interface AzureCsvRow {
   Description: string;
   "Area Path": string;
   "Iteration Path": string;
+  History: string;
 }
 
 const EFFORT_REGEX = /(?:### )?Effort(?:\(h\))?[\s\n\r]+(\d+)/i;
@@ -33,51 +39,25 @@ function labelsToNames(labels: Issue["labels"]): string[] {
   });
 }
 
-const GITLAB_TO_AZURE_STATE: Record<string, string> = {
-  approved: "Approved",
-  "needs-analysis": "New",
-  needsanalysis: "New",
-  "needs-triage": "New",
-  needstriage: "New",
-  package: "Committed",
-  tested: "Done",
-};
+/**
+ * GitLab issues and tasks are both imported as a Bug or a Product Backlog Item, never as an Azure
+ * Task: there is no 1:1 mapping between the two hierarchies.
+ */
+type AzureWorkItemType = "Bug" | "Product Backlog Item";
 
-function normalizeStateFromLabels(labels: string[]): string {
-  for (const label of labels) {
-    const match = label.match(/^status:\s*(.+)$/i);
-    if (!match) {
-      continue;
-    }
-    // Normalize: lowercase, collapse spaces to hyphens, strip leading/trailing
-    const raw = match[1].trim().toLowerCase().replace(/\s+/g, "-");
-    const noHyphen = raw.replace(/-/g, "");
-    const azureState = GITLAB_TO_AZURE_STATE[raw] ?? GITLAB_TO_AZURE_STATE[noHyphen];
-    if (azureState) {
-      return azureState;
-    }
-  }
-  return "New";
-}
+/** Azure DevOps long-text (HTML) fields accept roughly 1M characters. */
+export const AZURE_LONG_TEXT_LIMIT = 1_000_000;
 
-function normalizePriorityFromLabels(labels: string[]): string {
-  const fullText = labels.join(" ");
-  const match = fullText.match(/priority:(\d+)/i);
-  if (!match) {
-    return "";
-  }
-
-  const priority = Number.parseInt(match[1] ?? "", 10);
-  if (!Number.isFinite(priority)) {
-    return "";
-  }
-
-  return String(priority + 1);
-}
-
-function extractEffort(description: string): string {
+/** Effort from the description's "Effort(h)" section, else the GitLab time estimate in hours, else 0. */
+function extractEffort(issue: Issue, description: string): string {
   const match = EFFORT_REGEX.exec(description);
-  return match?.[1] ?? "0";
+  if (match) {
+    return match[1];
+  }
+  if (issue.time_estimate && issue.time_estimate > 0) {
+    return String(Math.round((issue.time_estimate / 3600) * 100) / 100);
+  }
+  return "0";
 }
 
 function isBugTitle(title: string): boolean {
@@ -103,7 +83,8 @@ export function issueToAzureCsvRow(
   options: AzureMappingOptions,
 ): AzureCsvRow {
   const title = `${issue.iid} ${issue.title || "Untitled"}`;
-  const isBug = isBugTitle(title);
+  const workItemType: AzureWorkItemType = isBugTitle(title) ? "Bug" : "Product Backlog Item";
+  const isBug = workItemType === "Bug";
   const labels = labelsToNames(issue.labels);
   const url = issue.web_url || "";
 
@@ -111,22 +92,25 @@ export function issueToAzureCsvRow(
   const labelTags = labels.join(",");
   const tags = [labelTags, defaultTags].filter((value) => value && value.length > 0).join(",");
 
-  const markdownDescription = `[#${issue.iid}](${url})\n\n${descriptionWithEmbeddedMedia}`;
+  const markdownDescription = `[#${issue.iid}](${url})
+
+${descriptionWithEmbeddedMedia}`;
   const htmlDescription = markdownToHtml(markdownDescription);
 
   return {
     ID: "",
     "System Info": "",
     Title: title,
-    "Work Item Type": isBug ? "Bug" : "Product Backlog Item",
+    "Work Item Type": workItemType,
     Tags: tags,
-    State: normalizeStateFromLabels(labels),
-    Priority: normalizePriorityFromLabels(labels),
-    Effort: extractEffort(descriptionWithEmbeddedMedia),
+    State: "New",
+    Priority: options.nativePriority || priorityFromLabels(labels),
+    Effort: extractEffort(issue, descriptionWithEmbeddedMedia),
     "Repro Steps": isBug ? htmlDescription : "",
     Description: isBug ? "" : htmlDescription,
     "Area Path": options.areaPath,
     "Iteration Path": options.iterationPath,
+    History: options.historyMarkdown ? markdownToHtml(options.historyMarkdown) : "",
   };
 }
 
@@ -144,6 +128,7 @@ export function toAzureCsv(rows: AzureCsvRow[]): string {
     "Description",
     "Area Path",
     "Iteration Path",
+    "History",
   ];
 
   const lines: string[] = [];
@@ -154,5 +139,7 @@ export function toAzureCsv(rows: AzureCsvRow[]): string {
     lines.push(values.join(","));
   }
 
-  return `${lines.join("\n")}\n`;
+  // BOM so Azure/Excel read accented characters as UTF-8.
+  const bom = String.fromCharCode(0xfeff);
+  return `${bom}${lines.join("\n")}\n`;
 }

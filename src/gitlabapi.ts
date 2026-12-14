@@ -144,6 +144,8 @@ export function jsonDataToIssue(issue: any): Issue {
     milestone: dataToMilestone(issue.milestone),
     labels: issue.labels as Label[],
     user_notes_count: issue.user_notes_count,
+    issue_type: issue.issue_type ?? issue.type?.toLowerCase(),
+    time_estimate: issue.time_stats?.time_estimate,
     merge_requests_count: issue.merge_requests_count,
   };
 }
@@ -246,6 +248,10 @@ export class Issue {
   public labels: Label[] = [];
   public user_notes_count: number | undefined = undefined;
   public merge_requests_count: number = 0;
+  /** GitLab work item type of the issue ("issue", "task", "incident", ...). */
+  public issue_type?: string = undefined;
+  /** Time estimate in seconds. */
+  public time_estimate?: number = undefined;
 }
 
 export class MergeRequest {
@@ -435,6 +441,10 @@ export class GitLab {
     };
   }
 
+  public get instanceUrl(): string {
+    return this.url;
+  }
+
   public joinUrl(relativeUrl: string): string {
     return new URL(relativeUrl, this.url).href;
   }
@@ -480,20 +490,38 @@ export class GitLab {
     });
   }
 
-  public async fetchProjectUpload(projectId: number, uploadPath: string): Promise<Response> {
+  private async fetchUpload(ownerPrefix: string, uploadPath: string): Promise<Response> {
     const normalizedPath = uploadPath.replace(/^\/uploads\//i, "").replace(/^\/+/, "");
     const encodedPath = normalizedPath
       .split("/")
       .filter((segment) => segment.length > 0)
-      .map((segment) => encodeURIComponent(segment))
+      .map((segment) => {
+        // Markdown upload paths are already URL-encoded: decode first to avoid "%2520"-style double encoding.
+        let decoded = segment;
+        try {
+          decoded = decodeURIComponent(segment);
+        } catch {
+          // keep the raw segment if it contains a stray "%"
+        }
+        return encodeURIComponent(decoded);
+      })
       .join("/");
 
-    const fullUrl = `${this.url}/api/v4/projects/${projectId}/uploads/${encodedPath}`;
+    const fullUrl = `${this.url}/api/v4/${ownerPrefix}/uploads/${encodedPath}`;
     const fetcher = this.getFetcher();
 
     return await fetcher(fullUrl, {
       method: "GET",
     });
+  }
+
+  public async fetchProjectUpload(projectId: number, uploadPath: string): Promise<Response> {
+    return this.fetchUpload(`projects/${projectId}`, uploadPath);
+  }
+
+  /** Upload of a group-level item (epic); `group` is the group id or full path. */
+  public async fetchGroupUpload(group: number | string, uploadPath: string): Promise<Response> {
+    return this.fetchUpload(`groups/${encodeURIComponent(String(group))}`, uploadPath);
   }
 
   public async downloadFile(url: string, params: { localFilepath: string }): Promise<string> {
@@ -628,31 +656,6 @@ export class GitLab {
     const projectPrefix = `projects/${projectID}/issues/${issueID}`;
     const result: Issue = await this.fetch(`${projectPrefix}`, params).then((issue) => {
       return jsonDataToIssue(issue);
-    });
-    return result;
-  }
-
-  async getWorkItem(projectID: number, workItemIid: number): Promise<Issue> {
-    const projectPrefix = `projects/${projectID}/work_items/${workItemIid}`;
-    const result: Issue = await this.fetch(`${projectPrefix}`).then((item) => {
-      return {
-        title: item.title || "",
-        description: item.description || "",
-        web_url: item.web_url || "",
-        id: item.id || 0,
-        iid: item.iid || workItemIid,
-        reference_full: item.references?.full || `#${workItemIid}`,
-        state: item.state || "",
-        updated_at: item.updated_at || "",
-        created_at: item.created_at || "",
-        author: maybeUserFromJson(item.author),
-        assignees: (item.assignees || []).map(userFromJson),
-        project_id: item.project_id || projectID,
-        milestone: undefined,
-        labels: (item.labels || []) as Label[],
-        user_notes_count: item.user_notes_count,
-        merge_requests_count: item.merge_requests_count || 0,
-      };
     });
     return result;
   }
