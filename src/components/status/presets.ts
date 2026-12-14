@@ -120,6 +120,6 @@ export function predefinedPresets(): Status[] {
       emoji: "globe_with_meridians",
       message: "Just saving the World",
       clear_status_after: "",
-    }
+    },
   ];
 }

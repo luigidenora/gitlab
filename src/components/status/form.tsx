@@ -19,7 +19,7 @@ export function StatusForm(props: {
   const emoji = es?.emoji;
   const message = es?.message;
   const duration = es?.clear_status_after || "";
-  const availability = es?.availability === 'busy' || false;
+  const availability = es?.availability === "busy" || false;
   return (
     <Form
       actions={
